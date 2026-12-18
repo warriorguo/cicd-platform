@@ -36,3 +36,9 @@ defaults:
 ingress:
   host_template: "*.local.playquota.com"
   default_path: "/"
+
+# Apps exposing a UDP port (udp_port) are reached at <public_host>:<udp_node_port>.
+# Set this to the DNS name clients use (the node, or the router forwarding the ports
+# to it); only used to display the address. Env override: UDP_PUBLIC_HOST.
+udp:
+  public_host: ""

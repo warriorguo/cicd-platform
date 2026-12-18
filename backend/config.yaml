@@ -33,3 +33,6 @@ defaults:
   context_path: "."
   git_secret_ref: ""
   registry_secret_ref: "kaniko-docker-config-ssl-manual"
+# Apps exposing a UDP port are reached at <public_host>:<udp_node_port>; display only.
+udp:
+  public_host: ""

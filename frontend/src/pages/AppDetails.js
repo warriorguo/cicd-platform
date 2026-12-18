@@ -33,6 +33,7 @@ import {
 } from '@ant-design/icons';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { appsAPI } from '../services/api';
+import UdpSettingsFields, { udpFormValues } from '../components/UdpSettingsFields';
 import { getStatusBadge } from '../utils/statusHelpers';
 
 const { Option } = Select;
@@ -236,6 +237,7 @@ const AppDetails = ({ onAppDeleted }) => {
       cpu_limit: app?.cpu_limit || '200m',
       memory_request: app?.memory_request || '64Mi',
       memory_limit: app?.memory_limit || '256Mi',
+      ...udpFormValues(app),
     });
     setExternalDeployModalVisible(true);
   };
@@ -272,6 +274,7 @@ const AppDetails = ({ onAppDeleted }) => {
       cpu_limit: app?.cpu_limit || '200m',
       memory_request: app?.memory_request || '64Mi',
       memory_limit: app?.memory_limit || '256Mi',
+      ...udpFormValues(app),
     });
     setDeployModalVisible(true);
   };
@@ -293,6 +296,7 @@ const AppDetails = ({ onAppDeleted }) => {
       cpu_limit: app?.cpu_limit || '200m',
       memory_request: app?.memory_request || '64Mi',
       memory_limit: app?.memory_limit || '256Mi',
+      ...udpFormValues(app),
     });
     setReloadModalVisible(true);
   };
@@ -716,6 +720,18 @@ const AppDetails = ({ onAppDeleted }) => {
           <Descriptions.Item label="Target Namespace">
             <Tag color="green">{app.target_namespace}</Tag>
           </Descriptions.Item>
+          {app.udp_port > 0 && (
+            <Descriptions.Item label="UDP">
+              <Space wrap>
+                <span>
+                  container <code>{app.udp_port}</code> → node port{' '}
+                  <code>{app.udp_node_port || 'assigned on deploy'}</code>
+                </span>
+                {app.node_name && <Tag>node: {app.node_name}</Tag>}
+                {deployments[0]?.udp?.address && <code>{deployments[0].udp.address}</code>}
+              </Space>
+            </Descriptions.Item>
+          )}
         </Descriptions>
 
         {app.build_type === 'external-image' ? (
@@ -1156,6 +1172,8 @@ const AppDetails = ({ onAppDeleted }) => {
             </Space>
           </Form.Item>
 
+          <UdpSettingsFields />
+
           <Form.Item
             label="Environment Variables"
             help="Configure runtime environment variables for the deployment"
@@ -1278,6 +1296,8 @@ const AppDetails = ({ onAppDeleted }) => {
               </Space>
             </Space>
           </Form.Item>
+
+          <UdpSettingsFields />
 
           <Form.Item
             label="Environment Variables"
@@ -1405,6 +1425,8 @@ const AppDetails = ({ onAppDeleted }) => {
               </Space>
             </Space>
           </Form.Item>
+
+          <UdpSettingsFields />
 
           <Form.Item
             label="Environment Variables"

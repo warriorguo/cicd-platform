@@ -347,6 +347,7 @@ func (c *Client) CreateDeployPipelineRun(ctx context.Context, req *DeployPipelin
 		{"name": "cpu-limit", "value": req.CPULimit},
 		{"name": "memory-request", "value": req.MemoryRequest},
 		{"name": "memory-limit", "value": req.MemoryLimit},
+		{"name": "node-name", "value": req.NodeName},
 	}
 
 	// Add environment variables as JSON string

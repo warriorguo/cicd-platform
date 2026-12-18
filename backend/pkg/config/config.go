@@ -13,6 +13,7 @@ type Config struct {
 	Harbor   HarborConfig   `mapstructure:"harbor"`
 	Defaults DefaultsConfig `mapstructure:"defaults"`
 	Ingress  IngressConfig  `mapstructure:"ingress"`
+	UDP      UDPConfig      `mapstructure:"udp"`
 }
 
 type ServerConfig struct {
@@ -58,6 +59,14 @@ type IngressConfig struct {
 	TLSSecret    string `mapstructure:"tls_secret"`
 }
 
+// UDPConfig holds settings for apps that expose a UDP port outside the cluster.
+type UDPConfig struct {
+	// PublicHost is the address clients use to reach UDP node ports (a DNS name
+	// pointing at the node, or at a router that forwards the ports to it).
+	// Only used to show the full address; empty shows just the port.
+	PublicHost string `mapstructure:"public_host"`
+}
+
 func Load() (*Config, error) {
 	v := viper.New()
 
@@ -91,6 +100,7 @@ func Load() (*Config, error) {
 	v.SetDefault("ingress.host_template", "*.localhost")
 	v.SetDefault("ingress.default_path", "/")
 	v.SetDefault("ingress.tls_secret", "")
+	v.SetDefault("udp.public_host", "")
 
 	// Enable environment variable overrides with underscore separator
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))

@@ -58,6 +58,9 @@ Content-Type: application/json
 - `build_type` (optional): "dockerfile", "docker-compose", or "external-image"
 - `dockerfile_path` (optional): Path to Dockerfile, defaults to "Dockerfile"
 - `service_port` (optional): Service port, defaults to 8080
+- `udp_port` (optional): Container UDP port to expose outside the cluster; `0` removes it. See [UDP Ports](#udp-ports)
+- `udp_node_port` (optional): External node port for the UDP port; omit or `0` to let Kubernetes assign one (then kept across deploys)
+- `node_name` (optional): Pin pods to this Kubernetes node; `""` removes the pin
 
 #### Create App (External Image)
 ```
@@ -198,8 +201,11 @@ Content-Type: application/json
 - `cpu_limit` (optional): CPU limit for pod containers, defaults to "200m"
 - `memory_request` (optional): Memory request for pod containers, defaults to "64Mi"
 - `memory_limit` (optional): Memory limit for pod containers, defaults to "256Mi"
+- `udp_port` (optional): Container UDP port to expose outside the cluster; `0` removes it. See [UDP Ports](#udp-ports)
+- `udp_node_port` (optional): External node port for the UDP port; omit or `0` to let Kubernetes assign one (then kept across deploys)
+- `node_name` (optional): Pin pods to this Kubernetes node; `""` removes the pin
 
-Only releases with status `success` can be deployed.
+Only releases with status `success` can be deployed. Settings sent here are saved to the app.
 
 #### Rollback to Previous Release
 ```
@@ -235,7 +241,7 @@ Content-Type: application/json
   "replicas": 3
 }
 ```
-Scales the deployment to the specified number of replicas (0-100).
+Scales the deployment to the specified number of replicas (0-100). Apps with a `udp_port` are limited to 0 or 1 replica (`400` otherwise).
 
 #### Reload (Restart) Pods
 ```
@@ -259,6 +265,9 @@ Content-Type: application/json
 - `cpu_limit` (optional): CPU limit for pod containers
 - `memory_request` (optional): Memory request for pod containers
 - `memory_limit` (optional): Memory limit for pod containers
+- `udp_port` (optional): Container UDP port to expose outside the cluster; `0` removes it. See [UDP Ports](#udp-ports)
+- `udp_node_port` (optional): External node port for the UDP port; omit or `0` to let Kubernetes assign one (then kept across deploys)
+- `node_name` (optional): Pin pods to this Kubernetes node; `""` removes the pin
 
 Restarts all pods by creating a new deploy PipelineRun using the same image as the currently deployed release. Useful for picking up config changes or restarting unhealthy pods. Requires an existing deployed release.
 
@@ -312,6 +321,24 @@ Validates that the Dockerfile exists in the repository.
 GET /api/apps/{app_id}/ingress
 ```
 Returns Ingress configuration and URL for the app.
+
+---
+
+### UDP Ports
+
+For apps that need a public UDP port where the process sees each client's **real source IP:port** (e.g. a game relay doing NAT hole punching).
+
+- Set `udp_port` (and optionally `udp_node_port`, `node_name`) on create, deploy or reload.
+- On deploy/reload the backend creates a Service `<deploy-name>-udp` of type NodePort with `externalTrafficPolicy: Local`. kube-proxy forwards without SNAT, so source addresses are preserved. A taken or out-of-range node port fails the deploy request with `400`.
+- Packets only reach the pod through the node it runs on: pin it with `node_name` and point clients (or the router's port forward, `public:port → node:udp_node_port`) at that node.
+- UDP apps run a single replica (deploy/reload cap it at 1, scale refuses more).
+- The HTTP `service_port` + Ingress keep working alongside (e.g. `/metrics`).
+- `GET /api/apps/{id}/deployments` returns a `udp` block (`port`, `node_port`, `node_name`, `service_name`, and `address` when the server has `udp.public_host` configured).
+
+```bash
+curl -X POST "$CICD_URL/api/releases/42/deploy" -H 'Content-Type: application/json' \
+  -d '{"udp_port": 9050, "udp_node_port": 30950, "node_name": "k3s-node-1"}'
+```
 
 ---
 

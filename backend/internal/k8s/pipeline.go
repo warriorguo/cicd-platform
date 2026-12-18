@@ -38,6 +38,7 @@ type DeployPipelineRunRequest struct {
 	CPULimit         string // CPU limit (e.g. "200m")
 	MemoryRequest    string // Memory request (e.g. "64Mi")
 	MemoryLimit      string // Memory limit (e.g. "256Mi")
+	NodeName         string // Optional node to pin pods to (kubernetes.io/hostname)
 }
 
 /*

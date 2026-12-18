@@ -29,6 +29,9 @@ Complete API reference with request/response schemas.
   "cpu_limit": "200m",
   "memory_request": "64Mi",
   "memory_limit": "256Mi",
+  "udp_port": 0,
+  "udp_node_port": 0,
+  "node_name": "",
   "env_vars": [],
   "created_at": "2024-01-15T10:30:00Z",
   "updated_at": "2024-01-15T10:30:00Z"
@@ -56,6 +59,9 @@ Complete API reference with request/response schemas.
   "cpu_limit": "200m",
   "memory_request": "64Mi",
   "memory_limit": "256Mi",
+  "udp_port": 0,
+  "udp_node_port": 0,
+  "node_name": "",
   "env_vars": [],
   "created_at": "2024-01-15T10:30:00Z",
   "updated_at": "2024-01-15T10:30:00Z"
@@ -175,6 +181,7 @@ Create a new application.
 ```
 - For external-image: `external_image` is required, `git_url` must NOT be provided
 - For source builds: `git_url` is required
+- Optional for both: `udp_port`, `udp_node_port`, `node_name` (see the deploy endpoint below)
 
 **Response:** `201 Created`
 ```json
@@ -447,6 +454,9 @@ Deploy a successful release.
 | cpu_limit | string | No | "200m" | CPU limit for pod containers |
 | memory_request | string | No | "64Mi" | Memory request for pod containers |
 | memory_limit | string | No | "256Mi" | Memory limit for pod containers |
+| udp_port | int | No | app value | Container UDP port exposed outside the cluster; `0` removes it |
+| udp_node_port | int | No | app value | External node port; `0` = assigned by Kubernetes, then kept |
+| node_name | string | No | app value | Pin pods to this node (`kubernetes.io/hostname`); `""` unpins |
 
 **Response:** `200 OK`
 ```json
@@ -460,8 +470,11 @@ Deploy a successful release.
 }
 ```
 
+**UDP exposure:** when the app has a `udp_port`, the deploy creates/updates Service `<deploy-name>-udp` (type NodePort, `externalTrafficPolicy: Local`, so the app sees clients' real source IP:port), caps replicas at 1, and pins pods to `node_name` if set. Setting `udp_port` to `0` deletes that Service.
+
 **Errors:**
 - `400`: Can only deploy successful builds
+- `400`: Invalid `udp_port` / `udp_node_port` / `node_name`, or `Failed to configure UDP service` (e.g. node port taken or outside the cluster's range)
 - `409`: Another deployment is already running
 
 ---
@@ -502,6 +515,14 @@ Get current deployment status.
       },
       "namespace": "default",
       "deployment_name": "my-app",
+      "udp": {
+        "port": 9050,
+        "node_port": 30950,
+        "node_name": "k3s-node-1",
+        "service_name": "my-app-udp",
+        "external_traffic_policy": "Local",
+        "address": "relay.example.com:30950"
+      },
       "pods": [
         {
           "name": "my-app-7d4f5c6b7-abc12",
@@ -515,6 +536,7 @@ Get current deployment status.
   ]
 }
 ```
+`udp` is present only for apps with a `udp_port`; `address` only when the server sets `udp.public_host`.
 
 ---
 
@@ -530,6 +552,7 @@ Scale a deployment.
 
 **Constraints:**
 - `replicas`: 0-100
+- Apps with a `udp_port`: 0 or 1 (`400` otherwise)
 
 **Response:** `200 OK`
 ```json
@@ -565,7 +588,7 @@ Reload (restart) all pods using the same image as the currently deployed release
   "memory_limit": "512Mi"
 }
 ```
-All fields are optional. If `env_vars` or resource settings are provided, they are saved to the app and used for the new deployment.
+All fields are optional. If `env_vars`, resource settings or UDP settings (`udp_port`, `udp_node_port`, `node_name`, same as deploy) are provided, they are saved to the app and used for the new deployment.
 
 **Response:** `200 OK`
 ```json

@@ -67,6 +67,9 @@ type App struct {
 	MemoryRequest    string    `json:"memory_request" gorm:"default:'64Mi'"`   // Memory request for pod containers
 	MemoryLimit      string    `json:"memory_limit" gorm:"default:'256Mi'"`    // Memory limit for pod containers
 	EnvVars          EnvVars   `json:"env_vars" gorm:"type:jsonb"`
+	UDPPort          int       `json:"udp_port" gorm:"default:0"`      // Container UDP port exposed outside the cluster; 0 = none
+	UDPNodePort      int       `json:"udp_node_port" gorm:"default:0"` // External node port for UDP; 0 = assigned by Kubernetes, then kept
+	NodeName         string    `json:"node_name"`                      // Pin pods to this node (kubernetes.io/hostname); empty = any node
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 	DeletedAt        gorm.DeletedAt `json:"-" gorm:"index"`

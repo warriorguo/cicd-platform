@@ -3,6 +3,7 @@ import { Form, Input, InputNumber, Button, Card, message, Space, Select, Collaps
 import { ArrowLeftOutlined, SettingOutlined } from '@ant-design/icons';
 import { Link, useNavigate } from 'react-router-dom';
 import { appsAPI } from '../services/api';
+import UdpSettingsFields from '../components/UdpSettingsFields';
 
 const { Option } = Select;
 
@@ -17,6 +18,9 @@ const CreateApp = () => {
     setLoading(true);
     try {
       const payload = { name: values.name, service_port: values.service_port };
+      if (values.udp_port) payload.udp_port = values.udp_port;
+      if (values.udp_node_port) payload.udp_node_port = values.udp_node_port;
+      if (values.node_name) payload.node_name = values.node_name;
 
       if (buildMode === 'external') {
         payload.build_type = 'external-image';
@@ -175,6 +179,8 @@ const CreateApp = () => {
               max={65535}
             />
           </Form.Item>
+
+          <UdpSettingsFields />
 
           {buildMode === 'source' && (
             <Collapse

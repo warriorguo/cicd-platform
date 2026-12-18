@@ -49,6 +49,10 @@ spec:
       type: string
       description: Memory limit for pod containers
       default: "256Mi"
+    - name: node-name
+      type: string
+      description: Optional node to pin pods to (kubernetes.io/hostname); empty removes the pin
+      default: ""
 
   tasks:
     - name: update-deployment
@@ -75,6 +79,8 @@ spec:
           - name: MEMORY_REQUEST
             type: string
           - name: MEMORY_LIMIT
+            type: string
+          - name: NODE_NAME
             type: string
         steps:
           - name: update
@@ -174,6 +180,18 @@ spec:
                 echo "Created deployment and service for $(params.DEPLOYMENT_NAME)"
               fi
 
+              # Pin pods to a node (apps exposing UDP via externalTrafficPolicy=Local
+              # need a stable node), or drop a pin set by an earlier deploy.
+              # Setting the same value again leaves the pod template unchanged.
+              if [ -n "$(params.NODE_NAME)" ]; then
+                echo "Pinning pods to node $(params.NODE_NAME)..."
+                kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) \
+                  -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"$(params.NODE_NAME)"}}}}}'
+              else
+                kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) \
+                  -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":null}}}}}'
+              fi
+
               # Update environment variables if provided
               ENV_VARS='$(params.ENV_VARS)'
               if [ "$ENV_VARS" != "[]" ] && [ -n "$ENV_VARS" ]; then
@@ -215,3 +233,5 @@ spec:
           value: $(params.memory-request)
         - name: MEMORY_LIMIT
           value: $(params.memory-limit)
+        - name: NODE_NAME
+          value: $(params.node-name)

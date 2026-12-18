@@ -205,9 +205,15 @@ func (h *Handler) CreateApp(c *gin.Context) {
 		BuildType      models.BuildType `json:"build_type"`
 		DockerfilePath string           `json:"dockerfile_path"`
 		ServicePort    int              `json:"service_port"`
+		networkSettings
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var network models.App
+	if _, err := req.networkSettings.applyTo(&network); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -250,6 +256,9 @@ func (h *Handler) CreateApp(c *gin.Context) {
 			IngressEnabled:   true,
 			IngressHost:      "",
 			EnvVars:          models.EnvVars{},
+			UDPPort:          network.UDPPort,
+			UDPNodePort:      network.UDPNodePort,
+			NodeName:         network.NodeName,
 		}
 
 		if err := h.db.Create(&app).Error; err != nil {
@@ -303,6 +312,9 @@ func (h *Handler) CreateApp(c *gin.Context) {
 		IngressEnabled:    true,          // Enable Ingress by default
 		IngressHost:       "",            // Empty for path-based routing
 		EnvVars:           models.EnvVars{}, // Empty by default, will be configurable in deploy stage
+		UDPPort:           network.UDPPort,
+		UDPNodePort:       network.UDPNodePort,
+		NodeName:          network.NodeName,
 	}
 
 	if err := h.db.Create(&app).Error; err != nil {
@@ -927,6 +939,7 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 		CPULimit       string          `json:"cpu_limit"`
 		MemoryRequest  string          `json:"memory_request"`
 		MemoryLimit    string          `json:"memory_limit"`
+		networkSettings
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
@@ -966,6 +979,12 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 		release.App.MemoryLimit = req.MemoryLimit
 		appUpdated = true
 	}
+	if changed, err := req.networkSettings.applyTo(&release.App); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	} else if changed {
+		appUpdated = true
+	}
 	if appUpdated {
 		if err := h.db.Save(&release.App).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save app settings"})
@@ -987,11 +1006,20 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 		}
 	}
 
+	replicas = effectiveReplicas(&release.App, replicas)
+
 	// Check if there's already a deployment running for this app
 	var runningDeployCount int64
 	h.db.Model(&models.Release{}).Where("app_id = ? AND status = ? AND id != ?", release.AppID, models.StatusDeploying, release.ID).Count(&runningDeployCount)
 	if runningDeployCount > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "Another deployment is already running for this app"})
+		return
+	}
+
+	// Create, update or remove the UDP Service before deploying, so a bad
+	// node port (taken, out of range) is reported here instead of after the rollout
+	if err := h.syncUDPService(c.Request.Context(), &release.App); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Failed to configure UDP service: %v", err)})
 		return
 	}
 
@@ -1054,6 +1082,7 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 			CPULimit:         cpuLimit,
 			MemoryRequest:    memoryRequest,
 			MemoryLimit:      memoryLimit,
+			NodeName:         release.App.NodeName,
 		}
 
 		pipelineRunName, err := h.k8sClient.CreateDeployPipelineRun(c.Request.Context(), deployReq)
@@ -1492,6 +1521,9 @@ func (h *Handler) getKubernetesDeploymentInfo(ctx context.Context, app *models.A
 		"deployment_name": app.TargetDeployName,
 		"pods":         pods,
 	}
+	if udp := h.udpInfo(app); udp != nil {
+		deploymentInfo["udp"] = udp
+	}
 
 	return deploymentInfo, nil
 }
@@ -1516,6 +1548,11 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 	var app models.App
 	if err := h.db.First(&app, appID).Error; err != nil {
 		c.JSON(404, gin.H{"error": "Application not found"})
+		return
+	}
+
+	if effectiveReplicas(&app, req.Replicas) != req.Replicas {
+		c.JSON(400, gin.H{"error": "Apps exposing a UDP port run a single replica: their sessions live in one process"})
 		return
 	}
 
@@ -1569,6 +1606,7 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 		CPULimit       string          `json:"cpu_limit"`
 		MemoryRequest  string          `json:"memory_request"`
 		MemoryLimit    string          `json:"memory_limit"`
+		networkSettings
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
@@ -1612,6 +1650,12 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 		app.MemoryLimit = req.MemoryLimit
 		appUpdated = true
 	}
+	if changed, err := req.networkSettings.applyTo(&app); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	} else if changed {
+		appUpdated = true
+	}
 	if appUpdated {
 		if err := h.db.Save(&app).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save app settings"})
@@ -1627,11 +1671,18 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 		}
 	}
 
+	replicas = effectiveReplicas(&app, replicas)
+
 	// Check if there's already a deployment running for this app
 	var runningDeployCount int64
 	h.db.Model(&models.Release{}).Where("app_id = ? AND status = ?", appID, models.StatusDeploying).Count(&runningDeployCount)
 	if runningDeployCount > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "Another deployment is already running for this app"})
+		return
+	}
+
+	if err := h.syncUDPService(c.Request.Context(), &app); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Failed to configure UDP service: %v", err)})
 		return
 	}
 
@@ -1683,6 +1734,7 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 			CPULimit:         app.CPULimit,
 			MemoryRequest:    app.MemoryRequest,
 			MemoryLimit:      app.MemoryLimit,
+			NodeName:         app.NodeName,
 		}
 
 		pipelineRunName, err := h.k8sClient.CreateDeployPipelineRun(c.Request.Context(), deployReq)
@@ -1938,6 +1990,9 @@ func (h *Handler) DeleteApp(c *gin.Context) {
 			log.Printf("Failed to delete Ingress for app %s: %v", app.Name, err)
 		} else {
 			log.Printf("Successfully deleted Ingress for app %s", app.Name)
+		}
+		if err := h.k8sClient.DeleteUDPService(c.Request.Context(), app.TargetNamespace, app.TargetDeployName); err != nil {
+			log.Printf("Failed to delete UDP service for app %s: %v", app.Name, err)
 		}
 	}
 	
