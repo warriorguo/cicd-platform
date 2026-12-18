@@ -50,9 +50,13 @@ rules:
 - apiGroups: ["tekton.dev"]
   resources: ["taskruns"]
   verbs: ["get", "list", "watch"]
-# Tekton Pipelines and Tasks (read-only, for reference)
+# Tekton Pipelines (applied by the backend on startup from its embedded copy)
 - apiGroups: ["tekton.dev"]
-  resources: ["pipelines", "tasks", "clustertasks"]
+  resources: ["pipelines"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+# Tekton Tasks (read-only, for reference)
+- apiGroups: ["tekton.dev"]
+  resources: ["tasks", "clustertasks"]
   verbs: ["get", "list", "watch"]
 # PersistentVolumeClaims (for Tekton workspaces)
 - apiGroups: [""]

@@ -32,8 +32,9 @@ RUN apk add --no-cache git
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy backend source code
+# Copy backend source code and the Tekton pipelines it embeds
 COPY backend/ ./backend/
+COPY tekton/ ./tekton/
 
 # Build the binary
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o cicd-platform ./backend/cmd/main.go

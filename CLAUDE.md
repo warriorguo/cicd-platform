@@ -94,6 +94,7 @@ pages/
 ### Tekton Pipelines (`tekton/`)
 - `pipeline-build.yaml`: Git clone → Kaniko build → Push to registry
 - `pipeline-deploy.yaml`: Create/update Deployment + Service + Ingress
+- The two Pipelines are embedded into the backend (`tekton/embed.go`) and server-side applied to `k8s.pipeline_namespace` on startup, so deploying the platform also updates them. RBAC and other files in `tekton/` are still applied by hand.
 
 ## Configuration
 
