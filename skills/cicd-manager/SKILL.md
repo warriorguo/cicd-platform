@@ -196,6 +196,7 @@ Content-Type: application/json
 }
 ```
 - `env_vars` (optional): Environment variables for the deployment
+- `env_vars` values can be any string (JSON, quotes, backslashes, newlines). With `"is_secret": true` the value is saved but returned as `********` by every endpoint; sending `********` back keeps the saved value. A saved secret stays secret until the variable is removed from the list
 - `maxUnavailable` (optional): Max unavailable percentage during rollout, defaults to 25
 - `cpu_request` (optional): CPU request for pod containers, defaults to "50m"
 - `cpu_limit` (optional): CPU limit for pod containers, defaults to "200m"
@@ -206,6 +207,8 @@ Content-Type: application/json
 - `node_name` (optional): Pin pods to this Kubernetes node; `""` removes the pin
 
 Only releases with status `success` can be deployed. Settings sent here are saved to the app.
+
+If a deploy or reload fails, the release gets status `failed`, an `error_message` with the reason, and its output in `GET /api/releases/{release_id}/build-logs` (stage `update-deployment`). Image, env vars and settings are applied in one update, so a rejected update changes nothing.
 
 #### Rollback to Previous Release
 ```
@@ -260,6 +263,7 @@ Content-Type: application/json
 }
 ```
 - `env_vars` (optional): Updated environment variables (saved to app if provided)
+- `env_vars` values can be any string (JSON, quotes, backslashes, newlines). With `"is_secret": true` the value is saved but returned as `********` by every endpoint; sending `********` back keeps the saved value. A saved secret stays secret until the variable is removed from the list
 - `maxUnavailable` (optional): Max unavailable percentage during rollout, defaults to 25
 - `cpu_request` (optional): CPU request for pod containers
 - `cpu_limit` (optional): CPU limit for pod containers

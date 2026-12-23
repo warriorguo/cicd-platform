@@ -80,6 +80,7 @@ For external-image apps, `git_url` is empty and `registry_repo` stores the image
   "image_digest": "sha256:...",
   "status": "success",
   "k8s_ref": "my-app-release-1",
+  "error_message": "",
   "started_at": "2024-01-15T10:35:00Z",
   "finished_at": "2024-01-15T10:40:00Z",
   "ingress_created": true,
@@ -133,6 +134,10 @@ For external-image apps, `git_url` is empty and `registry_repo` stores the image
   "is_secret": false
 }
 ```
+
+`value` can be any string (JSON, quotes, backslashes, newlines). Kubernetes itself still expands `$(OTHER_VAR)` and turns `$$` into `$` in env values.
+
+With `"is_secret": true` the value is saved but returned as `********` by every endpoint, including pod describe. On deploy/reload, sending `********` keeps the saved value (`400` if no secret is saved under that name). A saved secret stays secret until the variable is removed from the list.
 
 ---
 
@@ -448,7 +453,7 @@ Deploy a successful release.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| env_vars | array | No | [] | Environment variables for the deployment |
+| env_vars | array | No | [] | Environment variables for the deployment; values can be any string. See [secret values](#envvar-model) |
 | maxUnavailable | int | No | 25 | Max unavailable percentage during rollout |
 | cpu_request | string | No | "50m" | CPU request for pod containers |
 | cpu_limit | string | No | "200m" | CPU limit for pod containers |
@@ -469,6 +474,8 @@ Deploy a successful release.
   }
 }
 ```
+
+**Failures:** a failed deploy or reload sets the release's `status` to `failed` and `error_message` to the reason, and stores the output under `GET /api/releases/{id}/build-logs` (stage `update-deployment`). Image, env vars and settings are applied in one update, so a rejected update changes nothing. If the update was applied but the new pods never became ready, `error_message` says so.
 
 **UDP exposure:** when the app has a `udp_port`, the deploy creates/updates Service `<deploy-name>-udp` (type NodePort, `externalTrafficPolicy: Local`, so the app sees clients' real source IP:port), caps replicas at 1, and pins pods to `node_name` if set. Setting `udp_port` to `0` deletes that Service.
 

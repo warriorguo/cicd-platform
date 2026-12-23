@@ -3,6 +3,7 @@ package models
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"time"
 	"gorm.io/gorm"
 )
@@ -15,12 +16,58 @@ const (
 	BuildTypeExternalImage  BuildType = "external-image"
 )
 
+// SecretMask replaces the value of secret env vars in API responses. Sent back
+// on deploy or reload, it means "keep the saved value".
+const SecretMask = "********"
+
 type EnvVar struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	IsSecret bool   `json:"is_secret"`
 }
 
 type EnvVars []EnvVar
+
+// Masked returns a copy with the values of secret variables hidden.
+func (e EnvVars) Masked() EnvVars {
+	if e == nil {
+		return nil
+	}
+	out := make(EnvVars, len(e))
+	copy(out, e)
+	for i := range out {
+		if out[i].IsSecret {
+			out[i].Value = SecretMask
+		}
+	}
+	return out
+}
+
+// Resolve prepares env vars sent by a client to replace the saved ones (e).
+// SecretMask becomes the saved value of that secret, and a variable saved as
+// secret stays secret, so clients that echo back what they read neither
+// overwrite nor expose it.
+func (e EnvVars) Resolve(incoming EnvVars) (EnvVars, error) {
+	saved := map[string]EnvVar{}
+	for _, v := range e {
+		if v.IsSecret {
+			saved[v.Name] = v
+		}
+	}
+	out := make(EnvVars, len(incoming))
+	for i, v := range incoming {
+		old, wasSecret := saved[v.Name]
+		if v.Value == SecretMask {
+			if !wasSecret {
+				return nil, fmt.Errorf("env var %q has the masked placeholder as its value, but no secret is saved under that name; send the real value", v.Name)
+			}
+			v.Value = old.Value
+		}
+		v.IsSecret = v.IsSecret || wasSecret
+		out[i] = v
+	}
+	return out, nil
+}
 
 // Scan implements sql.Scanner interface
 func (e *EnvVars) Scan(value interface{}) error {
@@ -77,6 +124,16 @@ type App struct {
 	Releases []Release `json:"releases,omitempty" gorm:"foreignKey:AppID"`
 }
 
+// MarshalJSON masks secret env vars, so no response containing an App (alone
+// or nested in a Release) can leak them. The database is unaffected: it stores
+// EnvVars through EnvVars.Value.
+func (a App) MarshalJSON() ([]byte, error) {
+	type plain App
+	p := plain(a)
+	p.EnvVars = a.EnvVars.Masked()
+	return json.Marshal(p)
+}
+
 type Release struct {
 	ID          uint           `json:"id" gorm:"primaryKey"`
 	AppID       uint           `json:"app_id" gorm:"not null;index"`
@@ -88,6 +145,7 @@ type Release struct {
 	StartedAt   *time.Time     `json:"started_at"`
 	FinishedAt  *time.Time     `json:"finished_at"`
 	K8sRef      string         `json:"k8s_ref"`
+	ErrorMessage string        `json:"error_message" gorm:"type:text"` // Why the release failed, when known
 	IngressCreated bool        `json:"ingress_created" gorm:"default:false"` // Track if Ingress was created
 	IngressHost    string      `json:"ingress_host"`     // The actual Ingress host used
 	IngressPath    string      `json:"ingress_path"`     // The actual Ingress path used

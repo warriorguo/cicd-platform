@@ -81,6 +81,7 @@ func (h *Handler) ReconcileStaleReleases() {
 
 		if pipelineRunName == "" {
 			log.Printf("ReconcileStaleReleases: release %d has no extractable PipelineRun name (K8sRef=%q), marking as failed", release.ID, release.K8sRef)
+			release.ErrorMessage = "The platform restarted before the pipeline run was recorded"
 			release.Status = models.StatusFailed
 			now := time.Now()
 			release.FinishedAt = &now
@@ -92,6 +93,7 @@ func (h *Handler) ReconcileStaleReleases() {
 		if err != nil {
 			// PipelineRun not found or GC'd — mark as failed
 			log.Printf("ReconcileStaleReleases: release %d PipelineRun %q not found (%v), marking as failed", release.ID, pipelineRunName, err)
+			release.ErrorMessage = fmt.Sprintf("Outcome unknown: the platform restarted and could not read pipeline run %s: %v", pipelineRunName, err)
 			release.Status = models.StatusFailed
 			now := time.Now()
 			release.FinishedAt = &now
@@ -148,10 +150,14 @@ func (h *Handler) ReconcileStaleReleases() {
 			go h.cleanupPipelineRun(pipelineRunName)
 
 		case "Failed":
-			release.Status = models.StatusFailed
-			now := time.Now()
-			release.FinishedAt = &now
-			h.db.Save(&release)
+			if release.Status == models.StatusDeploying {
+				h.failDeploy(&release, h.captureDeployFailure(ctx, release.ID, pipelineRunName))
+			} else {
+				release.Status = models.StatusFailed
+				now := time.Now()
+				release.FinishedAt = &now
+				h.db.Save(&release)
+			}
 			go h.cleanupPipelineRun(pipelineRunName)
 
 		case "Running", "Pending":
@@ -960,7 +966,12 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 	// Save env vars and resource settings to the app if provided
 	appUpdated := false
 	if len(req.EnvVars) > 0 {
-		release.App.EnvVars = req.EnvVars
+		envVars, err := release.App.EnvVars.Resolve(req.EnvVars)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		release.App.EnvVars = envVars
 		appUpdated = true
 	}
 	if req.CPURequest != "" {
@@ -1035,12 +1046,6 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 			maxUnavailable = 25 // Default to 25%
 		}
 
-		// Use request env vars if provided, otherwise use app's saved env vars
-		envVars := req.EnvVars
-		if len(envVars) == 0 {
-			envVars = release.App.EnvVars
-		}
-
 		// Extract ImageRepo and ImageTag from release.ImageTag
 		// This handles both regular (harbor.../myapp:abc1234) and external (nginx:1.25) images
 		deployImageRepo := release.App.RegistryRepo
@@ -1074,7 +1079,7 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 			TargetNamespace:  release.App.TargetNamespace,
 			TargetDeployName: release.App.TargetDeployName,
 			Replicas:         replicas,
-			EnvVars:          envVars,
+			EnvVars:          release.App.EnvVars, // includes any sent in this request
 			MaxUnavailable:   maxUnavailable,
 			ServicePort:      release.App.ServicePort,
 			ServiceAccount:   release.App.ServiceAccount,
@@ -1088,9 +1093,8 @@ func (h *Handler) DeployRelease(c *gin.Context) {
 		pipelineRunName, err := h.k8sClient.CreateDeployPipelineRun(c.Request.Context(), deployReq)
 		if err != nil {
 			// If PipelineRun creation fails, mark release as failed
-			release.Status = models.StatusFailed
-			h.db.Save(&release)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to create Deploy PipelineRun: %v", err)})
+			h.failDeploy(&release, fmt.Sprintf("Failed to create Deploy PipelineRun: %v", err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": release.ErrorMessage})
 			return
 		}
 
@@ -1131,10 +1135,7 @@ func (h *Handler) watchDeployPipelineRun(releaseID uint, pipelineRunName string)
 			// Timeout - mark as failed
 			var release models.Release
 			if err := h.db.First(&release, releaseID).Error; err == nil {
-				release.Status = models.StatusFailed
-				now := time.Now()
-				release.FinishedAt = &now
-				h.db.Save(&release)
+				h.failDeploy(&release, "Deployment timed out after 30 minutes. "+h.captureDeployFailure(ctx, releaseID, pipelineRunName))
 			}
 			go h.cleanupPipelineRun(pipelineRunName)
 			return
@@ -1207,9 +1208,7 @@ func (h *Handler) watchDeployPipelineRun(releaseID uint, pipelineRunName string)
 				return
 
 			case "Failed":
-				release.Status = models.StatusFailed
-				release.FinishedAt = &now
-				h.db.Save(&release)
+				h.failDeploy(&release, h.captureDeployFailure(ctx, releaseID, pipelineRunName))
 				go h.cleanupPipelineRun(pipelineRunName)
 				return
 			}
@@ -1631,7 +1630,12 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 	// Save env vars and resource settings to the app if provided
 	appUpdated := false
 	if len(req.EnvVars) > 0 {
-		app.EnvVars = req.EnvVars
+		envVars, err := app.EnvVars.Resolve(req.EnvVars)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		app.EnvVars = envVars
 		appUpdated = true
 	}
 	if req.CPURequest != "" {
@@ -1707,11 +1711,6 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 			maxUnavailable = 25
 		}
 
-		envVars := req.EnvVars
-		if len(envVars) == 0 {
-			envVars = app.EnvVars
-		}
-
 		// Extract ImageRepo and ImageTag from release.ImageTag
 		reloadImageRepo := app.RegistryRepo
 		reloadImageTag := release.ImageTag[strings.LastIndex(release.ImageTag, ":")+1:]
@@ -1726,7 +1725,7 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 			TargetNamespace:  app.TargetNamespace,
 			TargetDeployName: app.TargetDeployName,
 			Replicas:         replicas,
-			EnvVars:          envVars,
+			EnvVars:          app.EnvVars, // includes any sent in this request
 			MaxUnavailable:   maxUnavailable,
 			ServicePort:      app.ServicePort,
 			ServiceAccount:   app.ServiceAccount,
@@ -1739,9 +1738,8 @@ func (h *Handler) ReloadApp(c *gin.Context) {
 
 		pipelineRunName, err := h.k8sClient.CreateDeployPipelineRun(c.Request.Context(), deployReq)
 		if err != nil {
-			release.Status = models.StatusFailed
-			h.db.Save(&release)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to create Deploy PipelineRun: %v", err)})
+			h.failDeploy(&release, fmt.Sprintf("Failed to create Deploy PipelineRun: %v", err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": release.ErrorMessage})
 			return
 		}
 
@@ -1899,6 +1897,8 @@ func (h *Handler) GetPodDescribe(c *gin.Context) {
 		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to describe pod: %s", err.Error())})
 		return
 	}
+
+	maskSecretEnv(describe, app.EnvVars)
 
 	c.JSON(200, gin.H{
 		"pod_name":  podName,

@@ -378,7 +378,11 @@ const DeployDetails = () => {
           <Alert
             type="error"
             message="Deployment Failed"
-            description="The deployment process failed. Check the logs above for details."
+            description={
+              <span style={{ whiteSpace: 'pre-wrap' }}>
+                {release.error_message || 'The deployment process failed. Check the logs above for details.'}
+              </span>
+            }
             showIcon
             style={{ marginTop: 16 }}
           />

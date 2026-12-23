@@ -21,10 +21,13 @@ spec:
       type: string
       description: Number of replicas to deploy
       default: "1"
-    - name: env-vars
+    - name: env-vars-b64
       type: string
-      description: Environment variables as JSON array
-      default: "[]"
+      description: >-
+        Environment variables as a base64-encoded JSON array of {name, value}.
+        Encoded so no value can be altered by Tekton/Kubernetes $(...)
+        substitution or by the shell.
+      default: "W10=" # []
     - name: service-port
       type: string
       description: Container and service port
@@ -66,7 +69,7 @@ spec:
             type: string
           - name: REPLICAS
             type: string
-          - name: ENV_VARS
+          - name: ENV_VARS_B64
             type: string
           - name: SERVICE_PORT
             type: string
@@ -85,131 +88,155 @@ spec:
         steps:
           - name: update
             image: bitnami/kubectl:latest
+            # Parameters reach the script as environment variables, never spliced
+            # into its text, so quotes in a value cannot break (or inject) shell.
+            env:
+              - name: DEPLOYMENT_NAME
+                value: "$(params.DEPLOYMENT_NAME)"
+              - name: NAMESPACE
+                value: "$(params.NAMESPACE)"
+              - name: IMAGE
+                value: "$(params.IMAGE)"
+              - name: REPLICAS
+                value: "$(params.REPLICAS)"
+              - name: ENV_VARS_B64
+                value: "$(params.ENV_VARS_B64)"
+              - name: SERVICE_PORT
+                value: "$(params.SERVICE_PORT)"
+              - name: SERVICE_ACCOUNT
+                value: "$(params.SERVICE_ACCOUNT)"
+              - name: CPU_REQUEST
+                value: "$(params.CPU_REQUEST)"
+              - name: CPU_LIMIT
+                value: "$(params.CPU_LIMIT)"
+              - name: MEMORY_REQUEST
+                value: "$(params.MEMORY_REQUEST)"
+              - name: MEMORY_LIMIT
+                value: "$(params.MEMORY_LIMIT)"
+              - name: NODE_NAME
+                value: "$(params.NODE_NAME)"
             script: |
               #!/bin/bash
-              set -e
+              set -euo pipefail
 
-              echo "Creating or updating deployment $(params.DEPLOYMENT_NAME) in namespace $(params.NAMESPACE)"
+              # This output is stored as the release's build log: never print env values.
+              fail() {
+                echo "ERROR: $*"
+                exit 1
+              }
 
-              # Build serviceAccountName line if provided
-              SA_SPEC=""
-              if [ -n "$(params.SERVICE_ACCOUNT)" ]; then
-                SA_SPEC="serviceAccountName: $(params.SERVICE_ACCOUNT)"
-              fi
+              WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy.XXXXXX")
+              trap 'rm -rf "$WORK"' EXIT
 
-              # Check if deployment exists
-              if kubectl get deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) >/dev/null 2>&1; then
+              printf '%s' "$ENV_VARS_B64" | base64 -d > "$WORK/env.json" \
+                || fail "could not decode environment variables; deployment not changed"
+              ENV_NAMES=$(jq -r 'map(.name) | join(" ")' "$WORK/env.json") \
+                || fail "environment variables are not valid JSON; deployment not changed"
+
+              echo "Deploying $IMAGE as $DEPLOYMENT_NAME in namespace $NAMESPACE"
+              echo "Replicas: $REPLICAS, node: ${NODE_NAME:-any}, env vars set: ${ENV_NAMES:-none}"
+
+              kubectl get deployment "$DEPLOYMENT_NAME" -n "$NAMESPACE" --ignore-not-found -o json > "$WORK/current.json" \
+                || fail "could not read the current deployment; deployment not changed"
+
+              # restartedAt forces new pods even when nothing else changed (reload)
+              JQ_ARGS=(
+                --slurpfile env "$WORK/env.json"
+                --arg name "$DEPLOYMENT_NAME"
+                --arg namespace "$NAMESPACE"
+                --arg image "$IMAGE"
+                --arg replicas "$REPLICAS"
+                --arg port "$SERVICE_PORT"
+                --arg sa "$SERVICE_ACCOUNT"
+                --arg node "$NODE_NAME"
+                --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                --argjson resources "$(jq -n \
+                  --arg cr "$CPU_REQUEST" --arg cl "$CPU_LIMIT" \
+                  --arg mr "$MEMORY_REQUEST" --arg ml "$MEMORY_LIMIT" \
+                  '{requests: {cpu: $cr, memory: $mr}, limits: {cpu: $cl, memory: $ml}}')"
+              )
+
+              if [ -s "$WORK/current.json" ]; then
                 echo "Deployment exists, updating..."
 
-                # Update image
-                kubectl set image deployment/$(params.DEPLOYMENT_NAME) \
-                  *=$(params.IMAGE) \
-                  -n $(params.NAMESPACE)
+                # One patch carries every change, so the update applies completely or
+                # not at all (no new image running with the old env). Env vars already
+                # on the containers and not named here are kept. A null hostname drops
+                # a node pin set by an earlier deploy.
+                jq "${JQ_ARGS[@]}" '
+                  def set_env:
+                    reduce $env[0][] as $e (. // [];
+                      if any(.[]; .name == $e.name)
+                      then map(if .name == $e.name then $e else . end)
+                      else . + [$e] end);
+                  {spec: {
+                    replicas: ($replicas | tonumber),
+                    template: {
+                      metadata: {annotations: {"kubectl.kubernetes.io/restartedAt": $now}},
+                      spec: ({
+                        nodeSelector: {"kubernetes.io/hostname": (if $node == "" then null else $node end)},
+                        containers: (.spec.template.spec.containers
+                          | map(.image = $image | .env = (.env | set_env))
+                          | .[0].resources = $resources)
+                      } + (if $sa == "" then {} else {serviceAccountName: $sa} end))
+                    }
+                  }}' "$WORK/current.json" > "$WORK/patch.json" \
+                  || fail "could not build the deployment patch; deployment not changed"
 
-                # Scale deployment to desired replicas
-                echo "Scaling deployment to $(params.REPLICAS) replicas..."
-                kubectl scale deployment/$(params.DEPLOYMENT_NAME) \
-                  --replicas=$(params.REPLICAS) \
-                  -n $(params.NAMESPACE)
-
-                # Update service account if specified
-                if [ -n "$(params.SERVICE_ACCOUNT)" ]; then
-                  echo "Updating service account to $(params.SERVICE_ACCOUNT)..."
-                  kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) \
-                    -p '{"spec":{"template":{"spec":{"serviceAccountName":"$(params.SERVICE_ACCOUNT)"}}}}'
-                fi
-
-                # Update resource requests and limits
-                echo "Updating resource requests and limits..."
-                kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) --type=json \
-                  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/resources","value":{"requests":{"cpu":"$(params.CPU_REQUEST)","memory":"$(params.MEMORY_REQUEST)"},"limits":{"cpu":"$(params.CPU_LIMIT)","memory":"$(params.MEMORY_LIMIT)"}}}]'
+                kubectl patch deployment "$DEPLOYMENT_NAME" -n "$NAMESPACE" \
+                  --type=merge --patch-file "$WORK/patch.json" \
+                  || fail "Kubernetes rejected the update; deployment not changed"
               else
                 echo "Deployment does not exist, creating..."
 
-                # Create deployment using kubectl apply with YAML
-                cat <<EOFYAML | kubectl apply -f -
-              apiVersion: apps/v1
-              kind: Deployment
-              metadata:
-                name: $(params.DEPLOYMENT_NAME)
-                namespace: $(params.NAMESPACE)
-                labels:
-                  app: $(params.DEPLOYMENT_NAME)
-                  managed-by: cicd-platform
-              spec:
-                replicas: $(params.REPLICAS)
-                selector:
-                  matchLabels:
-                    app: $(params.DEPLOYMENT_NAME)
-                template:
-                  metadata:
-                    labels:
-                      app: $(params.DEPLOYMENT_NAME)
-                  spec:
-                    $SA_SPEC
-                    containers:
-                    - name: $(params.DEPLOYMENT_NAME)
-                      image: $(params.IMAGE)
-                      ports:
-                      - containerPort: $(params.SERVICE_PORT)
-                      resources:
-                        requests:
-                          memory: "$(params.MEMORY_REQUEST)"
-                          cpu: "$(params.CPU_REQUEST)"
-                        limits:
-                          memory: "$(params.MEMORY_LIMIT)"
-                          cpu: "$(params.CPU_LIMIT)"
-              ---
-              apiVersion: v1
-              kind: Service
-              metadata:
-                name: $(params.DEPLOYMENT_NAME)
-                namespace: $(params.NAMESPACE)
-                labels:
-                  app: $(params.DEPLOYMENT_NAME)
-              spec:
-                selector:
-                  app: $(params.DEPLOYMENT_NAME)
-                ports:
-                - port: $(params.SERVICE_PORT)
-                  targetPort: $(params.SERVICE_PORT)
-                  protocol: TCP
-                type: ClusterIP
-              EOFYAML
+                jq -n "${JQ_ARGS[@]}" '
+                  {apiVersion: "v1", kind: "List", items: [
+                    {
+                      apiVersion: "apps/v1", kind: "Deployment",
+                      metadata: {name: $name, namespace: $namespace,
+                                 labels: {app: $name, "managed-by": "cicd-platform"}},
+                      spec: {
+                        replicas: ($replicas | tonumber),
+                        selector: {matchLabels: {app: $name}},
+                        template: {
+                          metadata: {labels: {app: $name}},
+                          spec: ({
+                            containers: [{
+                              name: $name,
+                              image: $image,
+                              ports: [{containerPort: ($port | tonumber)}],
+                              env: $env[0],
+                              resources: $resources
+                            }]
+                          }
+                          + (if $sa == "" then {} else {serviceAccountName: $sa} end)
+                          + (if $node == "" then {} else {nodeSelector: {"kubernetes.io/hostname": $node}} end))
+                        }
+                      }
+                    },
+                    {
+                      apiVersion: "v1", kind: "Service",
+                      metadata: {name: $name, namespace: $namespace, labels: {app: $name}},
+                      spec: {
+                        type: "ClusterIP",
+                        selector: {app: $name},
+                        ports: [{port: ($port | tonumber), targetPort: ($port | tonumber), protocol: "TCP"}]
+                      }
+                    }
+                  ]}' > "$WORK/create.json" \
+                  || fail "could not build the deployment manifest; nothing created"
 
-                echo "Created deployment and service for $(params.DEPLOYMENT_NAME)"
+                kubectl apply -f "$WORK/create.json" \
+                  || fail "could not create the deployment and service"
               fi
-
-              # Pin pods to a node (apps exposing UDP via externalTrafficPolicy=Local
-              # need a stable node), or drop a pin set by an earlier deploy.
-              # Setting the same value again leaves the pod template unchanged.
-              if [ -n "$(params.NODE_NAME)" ]; then
-                echo "Pinning pods to node $(params.NODE_NAME)..."
-                kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) \
-                  -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"$(params.NODE_NAME)"}}}}}'
-              else
-                kubectl patch deployment $(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) \
-                  -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":null}}}}}'
-              fi
-
-              # Update environment variables if provided
-              ENV_VARS='$(params.ENV_VARS)'
-              if [ "$ENV_VARS" != "[]" ] && [ -n "$ENV_VARS" ]; then
-                echo "Applying environment variables..."
-                echo "$ENV_VARS" | jq -r '.[] | "--env=\(.name)=\(.value)"' | tr '\n' ' ' | xargs -r kubectl set env deployment/$(params.DEPLOYMENT_NAME) -n $(params.NAMESPACE) --containers='*'
-              fi
-
-              # Force restart pods (needed when image tag is unchanged, e.g. reload)
-              echo "Restarting deployment pods..."
-              kubectl rollout restart deployment/$(params.DEPLOYMENT_NAME) \
-                -n $(params.NAMESPACE)
 
               echo "Waiting for rollout to complete..."
-              kubectl rollout status deployment/$(params.DEPLOYMENT_NAME) \
-                -n $(params.NAMESPACE) \
-                --timeout=5m
+              if ! kubectl rollout status "deployment/$DEPLOYMENT_NAME" -n "$NAMESPACE" --timeout=5m; then
+                kubectl get pods -n "$NAMESPACE" -l "app=$DEPLOYMENT_NAME" || true
+                fail "the update (image, env and settings) was applied, but the new pods did not become ready"
+              fi
 
-              echo "Deployment $(params.DEPLOYMENT_NAME) ready successfully"
+              echo "Deployment $DEPLOYMENT_NAME ready successfully"
       params:
         - name: DEPLOYMENT_NAME
           value: $(params.deploy-name)
@@ -219,8 +246,8 @@ spec:
           value: "$(params.image-repo):$(params.image-tag)"
         - name: REPLICAS
           value: $(params.replicas)
-        - name: ENV_VARS
-          value: $(params.env-vars)
+        - name: ENV_VARS_B64
+          value: $(params.env-vars-b64)
         - name: SERVICE_PORT
           value: $(params.service-port)
         - name: SERVICE_ACCOUNT

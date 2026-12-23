@@ -3,6 +3,7 @@ package k8s
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,8 @@ import (
 	"k8s.io/client-go/dynamic"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/warriorguo/cicd-platform/backend/internal/models"
 )
 
 type Client struct {
@@ -350,15 +353,14 @@ func (c *Client) CreateDeployPipelineRun(ctx context.Context, req *DeployPipelin
 		{"name": "node-name", "value": req.NodeName},
 	}
 
-	// Add environment variables as JSON string
 	if len(req.EnvVars) > 0 {
-		envVarsJSON, err := json.Marshal(req.EnvVars)
+		encoded, err := encodeEnvVars(req.EnvVars)
 		if err != nil {
-			return "", fmt.Errorf("failed to marshal env vars: %w", err)
+			return "", err
 		}
 		params = append(params, map[string]interface{}{
-			"name":  "env-vars",
-			"value": string(envVarsJSON),
+			"name":  "env-vars-b64",
+			"value": encoded,
 		})
 	}
 
@@ -403,6 +405,38 @@ func (c *Client) CreateDeployPipelineRun(ctx context.Context, req *DeployPipelin
 	}
 
 	return pipelineRunName, nil
+}
+
+// encodeEnvVars renders env vars as the deploy pipeline's env-vars-b64 param:
+// a base64 JSON array of Kubernetes EnvVar objects (name and value only).
+func encodeEnvVars(envVars models.EnvVars) (string, error) {
+	env := make([]map[string]string, 0, len(envVars))
+	for _, e := range envVars {
+		env = append(env, map[string]string{"name": e.Name, "value": e.Value})
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal env vars: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+// GetPipelineRunMessage returns the message of the PipelineRun's Succeeded
+// condition, Tekton's own explanation of why a run failed.
+func (c *Client) GetPipelineRunMessage(ctx context.Context, name string) (string, error) {
+	res := schema.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "pipelineruns"}
+	pr, err := c.dynamicClient.Resource(res).Namespace(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get PipelineRun: %w", err)
+	}
+	conditions, _, _ := unstructured.NestedSlice(pr.Object, "status", "conditions")
+	for _, item := range conditions {
+		if cond, ok := item.(map[string]interface{}); ok && cond["type"] == "Succeeded" {
+			message, _, _ := unstructured.NestedString(cond, "message")
+			return message, nil
+		}
+	}
+	return "", nil
 }
 
 // GetPipelineRunStatus gets the status of a PipelineRun
